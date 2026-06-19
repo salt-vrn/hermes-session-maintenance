@@ -1,7 +1,7 @@
 ---
 name: hermes-session-maintenance
 description: "Use when sessions accumulate and memory/Disk usage grows. Monthly cleanup: close zombie sessions, prune old sessions, VACUUM state.db. Runs as a no-agent cron script — no LLM tokens spent."
-version: 1.0.0
+version: 1.1.0
 author: salt-vrn
 license: MIT
 platforms: [linux, macos]
@@ -156,6 +156,17 @@ The script automatically finds all profiles:
 
 No configuration needed — new profiles are picked up automatically.
 
+## Security & Reliability
+
+The script follows defensive bash practices:
+
+- **No Python code injection** — all variables (`db_path`, `DAYS_ZOMBIE`) are passed via `sys.argv`, not interpolated into Python strings. Paths with quotes or special characters are safe.
+- **flock** — prevents parallel execution. Two concurrent VACUUMs on the same SQLite file can cause corruption. The script acquires `/tmp/session-maintenance.lock` or exits immediately.
+- **Dependency checks** — `hermes` and `python3` are verified with `command -v` before any work begins. No silent failures.
+- **Safe prune parsing** — uses `(?<=Pruned )\d+` lookbehind to extract only the count, not arbitrary numbers from the output.
+- **Non-negative freed** — guards against VACUUM increasing file size (rare but possible with fill factor).
+- **printf '%b'** — instead of `echo -e` for portable escape sequence handling.
+
 ## Common Pitfalls
 
 1. **Running while the gateway is active.** The script writes to state.db while the gateway may also be writing. This is safe for SQLite (WAL mode handles concurrent reads/writes), but for maximum safety, schedule during low-activity hours (e.g., 04:00).
@@ -167,6 +178,10 @@ No configuration needed — new profiles are picked up automatically.
 4. **Forgetting to make the script executable.** `chmod +x` is required, otherwise `bash script.sh` works but direct execution fails.
 
 5. **Multiple Hermes installations.** If you have Hermes installed in both `~/.hermes` and another location, ensure `HERMES_HOME` is set correctly in the script.
+
+6. **hermes not in PATH.** The script checks for `hermes` at startup, but if it's installed in a non-standard location, symlink it or adjust PATH before running.
+
+7. **Parallel execution.** The script uses flock — if you see "Another instance is running", wait for it to finish or remove `/tmp/session-maintenance.lock` if you're sure no other instance is active.
 
 ## Verification Checklist
 

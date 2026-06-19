@@ -12,10 +12,23 @@
 #   - prune only affects ended sessions older than 7 days
 #   - Each profile is processed independently
 #   - Reports before/after stats
+#   - flock prevents parallel execution
 #
 # Usage: bash ~/.hermes/scripts/session-maintenance.sh
 
 set -euo pipefail
+
+# --- Dependency checks ---
+command -v hermes >/dev/null 2>&1 || { echo "ERROR: hermes not found in PATH"; exit 1; }
+command -v python3 >/dev/null 2>&1 || { echo "ERROR: python3 not found in PATH"; exit 1; }
+
+# --- Prevent parallel execution ---
+LOCKFILE="/tmp/session-maintenance.lock"
+exec 200>"$LOCKFILE"
+if ! flock -n 200; then
+    echo "ERROR: Another instance is running (lock: $LOCKFILE)"
+    exit 1
+fi
 
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 DAYS_ZOMBIE=1
@@ -35,12 +48,14 @@ process_profile() {
     local size_before
     size_before=$(du -b "$db_path" | awk '{print $1}')
 
-    # Step 1: Close zombie sessions
+    # Step 1: Close zombie sessions (safe: parameters via sys.argv)
     local zombies
     zombies=$(python3 -c "
-import sqlite3, time
-conn = sqlite3.connect('$db_path')
-cutoff = time.time() - ($DAYS_ZOMBIE * 86400)
+import sqlite3, time, sys
+db_path = sys.argv[1]
+days_zombie = int(sys.argv[2])
+conn = sqlite3.connect(db_path)
+cutoff = time.time() - (days_zombie * 86400)
 cur = conn.cursor()
 cur.execute('SELECT count(*) FROM sessions WHERE ended_at IS NULL AND started_at < ?', (cutoff,))
 count = cur.fetchone()[0]
@@ -49,29 +64,35 @@ if count > 0:
     conn.commit()
 conn.close()
 print(count)
-")
+" "$db_path" "$DAYS_ZOMBIE")
 
     # Step 2: Prune old sessions
+    local pruned_output
+    pruned_output=$(hermes -p "$name" sessions prune --older-than "$DAYS_PRUNE" --yes 2>&1 || true)
     local pruned
-    pruned=$(hermes -p "$name" sessions prune --older-than "$DAYS_PRUNE" --yes 2>&1 | grep -oP '\d+' || echo "0")
+    pruned=$(echo "$pruned_output" | grep -oP '(?<=Pruned )\d+' || echo "0")
 
-    # Step 3: VACUUM
+    # Step 3: VACUUM (safe: parameter via sys.argv)
     python3 -c "
-import sqlite3
-conn = sqlite3.connect('$db_path')
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
 conn.execute('VACUUM')
 conn.close()
-" 2>/dev/null
+" "$db_path"
 
     local size_after
     size_after=$(du -b "$db_path" | awk '{print $1}')
     local freed=$(( (size_before - size_after) / 1024 / 1024 ))
+    # Guard against negative values (VACUUM can increase file size slightly)
+    if [ "$freed" -lt 0 ]; then
+        freed=0
+    fi
 
-    # Remaining stats
+    # Remaining stats (safe: parameter via sys.argv)
     local stats
     stats=$(python3 -c "
-import sqlite3
-conn = sqlite3.connect('$db_path')
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
 cur = conn.cursor()
 cur.execute('SELECT count(*) FROM sessions')
 s = cur.fetchone()[0]
@@ -79,7 +100,7 @@ cur.execute('SELECT count(*) FROM messages')
 m = cur.fetchone()[0]
 conn.close()
 print(f'{s} sessions, {m} messages')
-")
+" "$db_path")
 
     log "  $name: zombies=$zombies pruned=$pruned freed=${freed}MB remaining=$stats"
 }
@@ -113,4 +134,4 @@ done
 log "=== Session Maintenance Done ==="
 
 # Output report
-echo -e "$REPORT"
+printf '%b' "$REPORT"
