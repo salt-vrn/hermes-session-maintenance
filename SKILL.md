@@ -1,5 +1,5 @@
 ---
-name: session-maintenance
+name: hermes-session-maintenance
 description: "Use when sessions accumulate and memory/Disk usage grows. Monthly cleanup: close zombie sessions, prune old sessions, VACUUM state.db. Runs as a no-agent cron script — no LLM tokens spent."
 version: 1.0.0
 author: salt-vrn
