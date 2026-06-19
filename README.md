@@ -98,9 +98,9 @@ DAYS_PRUNE=7     # Delete ended sessions older than N days
 VACUUM requires an **exclusive lock** on the database. If the Hermes gateway is actively writing to state.db, VACUUM will fail with `database is locked`.
 
 **Safe approaches:**
-- Schedule during low-activity hours (e.g., 04:00) — most sessions are idle
-- Stop the gateway before running, restart after — guarantees clean VACUUM
+- Schedule during low-activity hours (e.g., 04:00) — most sessions are idle, VACUUM takes seconds on small databases
 - Use `--dry-run` first to verify the script works correctly
+- If VACUUM fails with `database is locked` — the backup is safe, retry next month
 
 The script creates a backup before VACUUM as a safety net.
 

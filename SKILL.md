@@ -70,7 +70,7 @@ hermes -p "$PROFILE" sessions prune --older-than 7 --yes
 
 Before VACUUM, the script creates a timestamped backup of state.db in `$HERMES_HOME/backups/`. Backups older than 30 days are automatically cleaned up.
 
-> ⚠️ **VACUUM requires exclusive lock.** If the gateway is actively writing, VACUUM will fail with `database is locked`. For maximum safety, stop the gateway before running, or schedule during low-activity hours (e.g., 04:00).
+> ⚠️ **VACUUM requires exclusive lock.** If the gateway is actively writing, VACUUM will fail with `database is locked`. Schedule during low-activity hours (e.g., 04:00) when agents are idle — VACUUM takes seconds on small databases. The script creates a backup before VACUUM as a safety net. If VACUUM fails, data is safe — retry next month.
 
 ```sql
 VACUUM
@@ -185,7 +185,7 @@ The script follows defensive bash practices:
 
 ## Common Pitfalls
 
-1. **VACUUM requires exclusive lock.** If the gateway is writing to state.db, VACUUM will fail with `database is locked`. For production servers, either stop the gateway before running or schedule during low-activity hours. The script creates a backup before VACUUM as a safety net.
+1. **VACUUM requires exclusive lock.** If the gateway is writing to state.db, VACUUM will fail with `database is locked`. Schedule during low-activity hours (e.g., 04:00). The script creates a backup before VACUUM as a safety net. If VACUUM fails — data is safe, retry next month.
 
 2. **Running while the gateway is active.** The UPDATE for zombie sessions uses WAL-compatible writes (brief lock, not exclusive). VACUUM is the risky part — see pitfall #1.
 
