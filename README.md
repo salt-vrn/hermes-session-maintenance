@@ -1,8 +1,8 @@
 🌐 [Русский](README.ru.md)
 
-# Session Maintenance for Hermes Agent
+# hermes-session-maintenance
 
-A zero-token monthly cleanup script for [Hermes Agent](https://hermes-agent.nousresearch.com) that closes zombie sessions, prunes old data, and reclaims disk space — all without spending a single LLM token.
+A zero-token monthly cleanup script for [Hermes Agent](https://hermes-agent.nousresearch.com) that closes zombie sessions, prunes old data, backs up state.db, and reclaims disk space — all without spending a single LLM token.
 
 ## The Problem
 
@@ -21,9 +21,11 @@ For each Hermes profile (default + all named):
 
 | Step | Action | Threshold |
 |------|--------|-----------|
-| 1 | Close zombie sessions | `ended_at IS NULL` and older than 1 day |
-| 2 | Prune ended sessions | Older than 7 days (messages + FTS cascade) |
-| 3 | VACUUM state.db | Reclaim disk space |
+| 1 | Sanity check | Verify `started_at` is unix seconds (not ms/ISO) |
+| 2 | Close zombie sessions | `ended_at IS NULL` and older than 1 day |
+| 3 | Prune ended sessions | Older than 7 days (messages + FTS cascade) |
+| 4 | Backup state.db | Timestamped copy in `~/.hermes/backups/` (30-day retention) |
+| 5 | VACUUM state.db | Reclaim disk space |
 
 ## Quick Start
 
@@ -33,7 +35,10 @@ mkdir -p ~/.hermes/scripts
 cp scripts/session-maintenance.sh ~/.hermes/scripts/
 chmod +x ~/.hermes/scripts/session-maintenance.sh
 
-# Run manually
+# Preview what would happen (safe, no changes)
+bash ~/.hermes/scripts/session-maintenance.sh --dry-run
+
+# Run for real
 bash ~/.hermes/scripts/session-maintenance.sh
 ```
 
@@ -53,8 +58,19 @@ Or use `/cron create` with:
 
 ```
 === Session Maintenance Start ===
-  default: zombies=3 pruned=12 freed=45MB remaining=150 sessions, 8420 messages
-  frame: zombies=0 pruned=2 freed=8MB remaining=45 sessions, 2100 messages
+10:00:01 default: zombies=3 pruned=12 freed=45MB remaining=150 sessions, 8420 messages
+10:00:05 frame: zombies=0 pruned=2 freed=8MB remaining=45 sessions, 2100 messages
+=== Session Maintenance Done ===
+```
+
+Dry-run output:
+
+```
+=== Session Maintenance Start === (DRY-RUN)
+10:00:01 default: [DRY-RUN] would close 3 zombie sessions
+10:00:01 default: [DRY-RUN] would prune ended sessions older than 7 days
+10:00:02 default: [DRY-RUN] would backup and VACUUM (45MB)
+10:00:02 default: [DRY-RUN] current state: 150 sessions, 8420 messages
 === Session Maintenance Done ===
 ```
 
@@ -70,20 +86,38 @@ DAYS_PRUNE=7     # Delete ended sessions older than N days
 ## How It Works
 
 1. **Profile discovery** — automatically finds `state.db` in `~/.hermes/` and `~/.hermes/profiles/*/`
-2. **Zombie closure** — sets `ended_at = started_at + 3600` for abandoned sessions
-3. **Pruning** — uses `hermes sessions prune` to remove old sessions with cascade
-4. **VACUUM** — rebuilds SQLite file, returning unused pages to OS
-5. **Report** — per-profile stats with freed space
+2. **Time format check** — verifies `started_at` is unix seconds; skips profile if format is unexpected
+3. **Zombie closure** — sets `ended_at = started_at` for abandoned sessions (no fabricated duration)
+4. **Pruning** — uses `hermes sessions prune` to remove old sessions with cascade (app-aware, safe)
+5. **Backup** — copies state.db to `~/.hermes/backups/` before VACUUM (30-day retention)
+6. **VACUUM** — rebuilds SQLite file, returning unused pages to OS
+7. **Report** — per-profile stats with freed space
+
+## ⚠️ Important: VACUUM and the Gateway
+
+VACUUM requires an **exclusive lock** on the database. If the Hermes gateway is actively writing to state.db, VACUUM will fail with `database is locked`.
+
+**Safe approaches:**
+- Schedule during low-activity hours (e.g., 04:00) — most sessions are idle
+- Stop the gateway before running, restart after — guarantees clean VACUUM
+- Use `--dry-run` first to verify the script works correctly
+
+The script creates a backup before VACUUM as a safety net.
 
 ## Safe by Design
 
 - Active sessions (< 1 day old) are **never touched**
 - Only ended sessions older than 7 days are pruned
+- `started_at` format is verified before any modifications
+- `ended_at = started_at` (no fabricated durations)
+- Backup before VACUUM with 30-day retention
+- `flock` prevents parallel execution
 - Each profile is processed independently
 - Reports before/after stats
 
 ## Requirements
 
+- **Linux** (requires GNU grep with PCRE, flock, du -b)
 - Hermes Agent installed
 - Bash 4+
 - Python 3 (for SQLite operations — comes with Hermes)

@@ -4,7 +4,8 @@
 # What it does:
 #   1. Closes zombie sessions (ended_at IS NULL, older than 1 day)
 #   2. Prunes ended sessions older than 7 days (messages + FTS cascade)
-#   3. VACUUMs each state.db to reclaim disk space
+#   3. Backs up state.db
+#   4. VACUUMs each state.db to reclaim disk space
 #
 # Safe by design:
 #   - Only touches sessions with ended_at IS NULL AND started_at < 1 day ago
@@ -13,10 +14,29 @@
 #   - Each profile is processed independently
 #   - Reports before/after stats
 #   - flock prevents parallel execution
+#   - Backup before VACUUM
+#   - Dry-run mode (--dry-run)
 #
-# Usage: bash ~/.hermes/scripts/session-maintenance.sh
+# ⚠️  VACUUM requires exclusive lock on the database.
+#     If the gateway is writing, VACUUM will fail with "database is locked".
+#     For maximum safety, stop the gateway before running, or schedule
+#     during low-activity hours (e.g., 04:00).
+#
+# Usage:
+#   bash ~/.hermes/scripts/session-maintenance.sh           # normal run
+#   bash ~/.hermes/scripts/session-maintenance.sh --dry-run # preview only
+#
+# Platform: Linux only (requires GNU grep, flock, du -b)
 
 set -euo pipefail
+
+# --- Parse arguments ---
+DRY_RUN=false
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=true ;;
+    esac
+done
 
 # --- Dependency checks ---
 command -v hermes >/dev/null 2>&1 || { echo "ERROR: hermes not found in PATH"; exit 1; }
@@ -33,9 +53,13 @@ fi
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 DAYS_ZOMBIE=1
 DAYS_PRUNE=7
-REPORT=""
+BACKUP_DIR="$HERMES_HOME/backups"
 
-log() { REPORT+="$(date '+%H:%M:%S') $*\n"; }
+log() {
+    local msg
+    msg="$(date '+%H:%M:%S') $*"
+    echo "$msg"
+}
 
 process_profile() {
     local name="$1"
@@ -48,47 +72,108 @@ process_profile() {
     local size_before
     size_before=$(du -b "$db_path" | awk '{print $1}')
 
-    # Step 1: Close zombie sessions (safe: parameters via sys.argv)
+    # Sanity check: verify started_at looks like unix seconds (not ms or ISO)
+    local time_format_ok
+    time_format_ok=$(python3 -c "
+import sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+cur = conn.cursor()
+# Check a recent session — started_at should be ~1.7 billion (unix seconds)
+# If it's >10^12, it's milliseconds. If it's a string, it's ISO.
+cur.execute('SELECT started_at FROM sessions ORDER BY started_at DESC LIMIT 1')
+row = cur.fetchone()
+conn.close()
+if row is None or row[0] is None:
+    print('empty')
+elif isinstance(row[0], str):
+    print('iso_string')
+elif row[0] > 10**12:
+    print('milliseconds')
+else:
+    print('ok')
+" "$db_path" || echo "error")
+
+    if [ "$time_format_ok" = "empty" ]; then
+        log "  $name: no sessions found, skipping"
+        return
+    elif [ "$time_format_ok" != "ok" ]; then
+        log "  $name: WARNING — started_at format is '$time_format_ok' (expected unix seconds). Skipping to avoid data corruption."
+        return
+    fi
+
+    # Step 1: Close zombie sessions
+    # NOTE: We use direct SQL because hermes CLI has no "close zombie" command.
+    # This is safe with WAL mode for concurrent reads, but the UPDATE may
+    # briefly lock the database.
     local zombies
-    zombies=$(python3 -c "
+    if [ "$DRY_RUN" = true ]; then
+        zombies=$(python3 -c "
 import sqlite3, time, sys
-db_path = sys.argv[1]
-days_zombie = int(sys.argv[2])
-conn = sqlite3.connect(db_path)
-cutoff = time.time() - (days_zombie * 86400)
+conn = sqlite3.connect(sys.argv[1])
+cutoff = time.time() - (int(sys.argv[2]) * 86400)
+cur = conn.cursor()
+cur.execute('SELECT count(*) FROM sessions WHERE ended_at IS NULL AND started_at < ?', (cutoff,))
+count = cur.fetchone()[0]
+conn.close()
+print(count)
+" "$db_path" "$DAYS_ZOMBIE")
+        log "  $name: [DRY-RUN] would close $zombies zombie sessions"
+    else
+        zombies=$(python3 -c "
+import sqlite3, time, sys
+conn = sqlite3.connect(sys.argv[1])
+cutoff = time.time() - (int(sys.argv[2]) * 86400)
 cur = conn.cursor()
 cur.execute('SELECT count(*) FROM sessions WHERE ended_at IS NULL AND started_at < ?', (cutoff,))
 count = cur.fetchone()[0]
 if count > 0:
-    cur.execute('UPDATE sessions SET ended_at = started_at + 3600 WHERE ended_at IS NULL AND started_at < ?', (cutoff,))
+    # Use started_at (not +3600) — we don't know the real end time
+    cur.execute('UPDATE sessions SET ended_at = started_at WHERE ended_at IS NULL AND started_at < ?', (cutoff,))
     conn.commit()
 conn.close()
 print(count)
 " "$db_path" "$DAYS_ZOMBIE")
+    fi
 
-    # Step 2: Prune old sessions
-    local pruned_output
-    pruned_output=$(hermes -p "$name" sessions prune --older-than "$DAYS_PRUNE" --yes 2>&1 || true)
-    local pruned
-    pruned=$(echo "$pruned_output" | grep -oP '(?<=Pruned )\d+' || echo "0")
+    # Step 2: Prune old sessions (via CLI — app-aware, safe)
+    local pruned=0
+    if [ "$DRY_RUN" = true ]; then
+        log "  $name: [DRY-RUN] would prune ended sessions older than $DAYS_PRUNE days"
+    else
+        local pruned_output
+        pruned_output=$(hermes -p "$name" sessions prune --older-than "$DAYS_PRUNE" --yes 2>&1 || true)
+        pruned=$(echo "$pruned_output" | grep -oP '(?<=Pruned )\d+' || echo "0")
+    fi
 
-    # Step 3: VACUUM (safe: parameter via sys.argv)
-    python3 -c "
+    # Step 3: Backup + VACUUM
+    if [ "$DRY_RUN" = true ]; then
+        log "  $name: [DRY-RUN] would backup and VACUUM ($(( size_before / 1024 / 1024 ))MB)"
+    else
+        # Backup before VACUUM
+        mkdir -p "$BACKUP_DIR"
+        local backup_name="${name}-$(date '+%Y%m%d-%H%M%S').db"
+        cp "$db_path" "$BACKUP_DIR/$backup_name"
+
+        # VACUUM requires exclusive lock — will fail if gateway is actively writing
+        python3 -c "
 import sqlite3, sys
 conn = sqlite3.connect(sys.argv[1])
 conn.execute('VACUUM')
 conn.close()
 " "$db_path"
 
+        # Clean up backups older than 30 days
+        find "$BACKUP_DIR" -name "*.db" -mtime +30 -delete 2>/dev/null || true
+    fi
+
     local size_after
     size_after=$(du -b "$db_path" | awk '{print $1}')
     local freed=$(( (size_before - size_after) / 1024 / 1024 ))
-    # Guard against negative values (VACUUM can increase file size slightly)
     if [ "$freed" -lt 0 ]; then
         freed=0
     fi
 
-    # Remaining stats (safe: parameter via sys.argv)
+    # Remaining stats
     local stats
     stats=$(python3 -c "
 import sqlite3, sys
@@ -102,10 +187,14 @@ conn.close()
 print(f'{s} sessions, {m} messages')
 " "$db_path")
 
-    log "  $name: zombies=$zombies pruned=$pruned freed=${freed}MB remaining=$stats"
+    if [ "$DRY_RUN" = true ]; then
+        log "  $name: [DRY-RUN] current state: $stats"
+    else
+        log "  $name: zombies=$zombies pruned=$pruned freed=${freed}MB remaining=$stats"
+    fi
 }
 
-log "=== Session Maintenance Start ==="
+log "=== Session Maintenance Start ===${DRY_RUN:+ (DRY-RUN)}"
 
 # Discover profiles
 PROFILES=()
@@ -132,6 +221,3 @@ for entry in "${PROFILES[@]}"; do
 done
 
 log "=== Session Maintenance Done ==="
-
-# Output report
-printf '%b' "$REPORT"

@@ -1,10 +1,10 @@
 ---
 name: hermes-session-maintenance
 description: "Use when sessions accumulate and memory/Disk usage grows. Monthly cleanup: close zombie sessions, prune old sessions, VACUUM state.db. Runs as a no-agent cron script — no LLM tokens spent."
-version: 1.1.0
+version: 1.2.0
 author: salt-vrn
 license: MIT
-platforms: [linux, macos]
+platforms: [linux]
 metadata:
   hermes:
     tags: [sessions, maintenance, cleanup, cron, memory, vacuum, sqlite]
@@ -43,14 +43,16 @@ For **each profile** (default + all named profiles):
 
 Zombie sessions are sessions where `ended_at IS NULL` and `started_at` is older than 1 day. These sessions were never properly closed — the gateway crashed, the agent was killed mid-session, or a network interruption dropped the connection.
 
-The script sets `ended_at = started_at + 3600` (1 hour after start) as a reasonable estimate.
+The script sets `ended_at = started_at` — we don't know the real end time, so we use the start time rather than fabricating a duration.
 
 ```sql
 UPDATE sessions
-SET ended_at = started_at + 3600
+SET ended_at = started_at
 WHERE ended_at IS NULL
   AND started_at < (now - 86400)
 ```
+
+> ⚠️ Direct SQL is used because `hermes` CLI has no "close zombie sessions" command. This is safe with WAL mode for concurrent reads, but the UPDATE may briefly lock the database.
 
 **Why 1 day?** Active sessions under 24 hours old might genuinely still be running. The threshold avoids closing a long-running task.
 
@@ -64,12 +66,26 @@ hermes -p "$PROFILE" sessions prune --older-than 7 --yes
 
 **Why 7 days?** Enough history for debugging recent issues, old enough to prevent unbounded growth.
 
-### Step 3: VACUUM
+### Step 3: Backup + VACUUM
 
-SQLite's `DELETE` doesn't release disk pages. `VACUUM` rebuilds the database file, returning unused space to the OS.
+Before VACUUM, the script creates a timestamped backup of state.db in `$HERMES_HOME/backups/`. Backups older than 30 days are automatically cleaned up.
+
+> ⚠️ **VACUUM requires exclusive lock.** If the gateway is actively writing, VACUUM will fail with `database is locked`. For maximum safety, stop the gateway before running, or schedule during low-activity hours (e.g., 04:00).
 
 ```sql
 VACUUM
+```
+
+### Step 4: Time Format Sanity Check
+
+Before modifying any data, the script verifies that `started_at` contains unix seconds (not milliseconds or ISO strings). If the format is unexpected, the profile is skipped with a warning — preventing silent data corruption.
+
+### Dry-Run Mode
+
+Run with `--dry-run` to preview what would be changed without modifying anything:
+
+```bash
+bash ~/.hermes/scripts/session-maintenance.sh --dry-run
 ```
 
 ### Report
@@ -169,9 +185,11 @@ The script follows defensive bash practices:
 
 ## Common Pitfalls
 
-1. **Running while the gateway is active.** The script writes to state.db while the gateway may also be writing. This is safe for SQLite (WAL mode handles concurrent reads/writes), but for maximum safety, schedule during low-activity hours (e.g., 04:00).
+1. **VACUUM requires exclusive lock.** If the gateway is writing to state.db, VACUUM will fail with `database is locked`. For production servers, either stop the gateway before running or schedule during low-activity hours. The script creates a backup before VACUUM as a safety net.
 
-2. **Pruning too aggressively.** If you set `DAYS_PRUNE=1`, you'll lose all session history. Start with 7 days, adjust based on your needs.
+2. **Running while the gateway is active.** The UPDATE for zombie sessions uses WAL-compatible writes (brief lock, not exclusive). VACUUM is the risky part — see pitfall #1.
+
+3. **Pruning too aggressively.** If you set `DAYS_PRUNE=1`, you'll lose all session history. Start with 7 days, adjust based on your needs.
 
 3. **Expecting immediate memory relief.** VACUUM reclaims *disk* space. RAM relief comes from the gateway not loading pruned sessions into its working set. Restart the gateway after cleanup for maximum effect.
 
